@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.11
+// @version            5.3.0.12
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -234,6 +234,7 @@ entries: [
 { key: 'pk_search_engine', type: 'enum', defaultValue: 'google', localLimit: { allowed: ['google', 'yandex', 'saucenao', 'tracemoe'], maxLen: 32 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_search_share_phrase_prompt', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_dup_strictness', type: 'enum', defaultValue: 'strict', localLimit: { allowed: ['strict', 'normal', 'loose'], maxLen: 32 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
+{ key: 'pk_dup_fuzzy_name', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_expired_shares', type: 'jsonArray', defaultValue: '[]', localLimit: { maxItems: 500, preferredItems: 50, maxFieldLen: 512, maxSize: 64 * CONFIG_SIZE.KB, keepRecent: true }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'dedupeByShare' },
 { key: 'pk_share_limits', type: 'shareLimits', defaultValue: '{}', localLimit: { maxItems: 500, maxKeyLen: 128, maxSize: 128 * CONFIG_SIZE.KB }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'mapLocalFirst' },
 { key: 'pk_share_update_times', type: 'jsonMap', defaultValue: '{}', localLimit: { maxItems: 500, maxKeyLen: 128, maxFieldLen: 64, maxSize: 64 * CONFIG_SIZE.KB }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'mapLocalFirst' },
@@ -26804,7 +26805,7 @@ left.forEach(token => { if (right.has(token)) common++; });
 return (2 * common) / (left.size + right.size);
 };
 const fuzzyBuckets = new Map();
-for (const item of candidates) {
+if (cfg.fuzzyName !== false) for (const item of candidates) {
 if (assigned.has(item.id)) continue;
 const name = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'));
 if (!name) continue;
@@ -58188,6 +58189,11 @@ const m = showLargeModal(`
     <input type="checkbox" id="scan_costume_versions" style="margin-right:12px; accent-color:var(--pk-pri);">
     <span class="pk-file-analysis-option-text">${getLang() === 'ko' ? '의상 차이 무시 (제목 기준)' : 'Ignore outfit variants (match by title)'}</span>
 </label>
+<label for="scan_fuzzy_name" class="pk-file-analysis-option-label"
+       style="display:flex; align-items:center; min-height:44px; padding:0 15px; cursor:pointer;">
+    <input type="checkbox" id="scan_fuzzy_name" ${gmGet('pk_dup_fuzzy_name', true) ? 'checked' : ''} style="margin-right:12px; accent-color:var(--pk-pri);">
+    <span class="pk-file-analysis-option-text">${getLang() === 'ko' ? '이름만 비슷해도 묶기 (크기·길이 무시, 번호는 같아야 함)' : 'Group similar names only (ignore size/length, numbers must match)'}</span>
+</label>
 <div class="pk-custom-select" id="cs_sc_strict" style="margin-top:5px;">
 <div class="pk-select-label">${L.label_dup_strictness}</div>
 <div class="pk-select-trigger"><span id="txt_sc_strict">${currentStrict === 'loose' ? L.opt_loose : L.opt_strict}</span>${CONF.crumbIcons.down}</div>
@@ -58399,10 +58405,12 @@ await runFlattenScanOperation(false, selectedTargets, false);
 S.dupConfig = {
 video: m.querySelector('#scan_video').checked,
 matchCostumeVersions: m.querySelector('#scan_costume_versions').checked,
+fuzzyName: m.querySelector('#scan_fuzzy_name').checked,
 image: m.querySelector('#scan_image').checked,
 other: m.querySelector('#scan_other').checked
 };
 
+gmSet('pk_dup_fuzzy_name', S.dupConfig.fuzzyName);
 S.dupResultSig = '';
 S.virtualSortMaskSig = '';
 
