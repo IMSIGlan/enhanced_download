@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.12
+// @version            5.3.0.13
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -26402,6 +26402,9 @@ const duplicateProfile = strictness === 'loose' ? {
     nameSimilarityLimit: 0.90
 };
 
+// Name similarity limit for "group similar names only" (strict 80%, loose 50%).
+const fuzzyNameLimit = strictness === 'loose' ? 0.50 : 0.80;
+
 const normalizeDuplicateMetaName = (value) => {
 let name = String(value || '').replace(/[\r\n\v\f\u2028\u2029]+/g, ' ').trim().toLowerCase();
 name = name.replace(/\.[^/.]+$/, '');
@@ -26797,7 +26800,6 @@ if (!isRunningFn()) return groups;
 
 // Fuzzy name pass: files left over whose names are similar (with identical numbers), regardless of size/duration.
 // e.g. "Title 3A" / "Title 3B" / "Title 3C" group together, but "Ep 01" / "Ep 02" do not.
-const fuzzyNameLimit = strictness === 'loose' ? 0.70 : 0.78;
 const fuzzyGramSimilarity = (left, right) => {
 if (!left.size || !right.size) return 0;
 let common = 0;
@@ -26873,7 +26875,7 @@ for (const group of groups) {
     for (const id of group.ids) {
         const part = { id, ...titleParts(itemsById.get(id).name) };
         const matches = titleGroups.filter(parts => parts.every(other =>
-            part.numbers === other.numbers && duplicateNameSimilarity(part.title, other.title) >= 0.78
+            part.numbers === other.numbers && duplicateNameSimilarity(part.title, other.title) >= (cfg.fuzzyName !== false ? Math.min(0.78, fuzzyNameLimit) : 0.78)
         ));
         if (matches.length === 1) matches[0].push(part);
         else titleGroups.push([part]);
