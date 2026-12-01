@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.9
+// @version            5.3.0.10
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -26368,6 +26368,20 @@ if (S.liveRefreshCtx === ctx) S.liveRefreshCtx = null;
 if (S.mergeRefreshCtx === ctx) S.mergeRefreshCtx = null;
 }
 
+// Media kind for duplicate checks: use mime_type, and fall back to the file extension
+// when PikPak has not filled in a usable mime_type yet (e.g. files not transcoded).
+function getDupMediaKind(item) {
+const mime = String(item && item.mime_type || '').toLowerCase();
+if (mime.startsWith('video')) return 'video';
+if (mime.startsWith('image')) return 'image';
+const ext = (String(item && item.name || '').match(/\.([a-z0-9]{1,8})$/i) || [])[1];
+const e = ext ? ext.toLowerCase() : '';
+if (/^(?:mp4|m4v|mkv|avi|mov|wmv|flv|webm|ts|m2ts|mts|mpg|mpeg|3gp|rmvb|rm|vob|ogv|f4v|asf)$/.test(e)) return 'video';
+if (/^(?:jpe?g|png|gif|webp|bmp|heic|heif|avif|tiff?|svg)$/.test(e)) return 'image';
+if (!mime && !e) return '';
+return 'other';
+}
+
 const computeDuplicateGroups = async (candidates, cfg, isRunningFn) => {
 const groups =[];
 const assigned = new Set();
@@ -26429,8 +26443,7 @@ return Math.min(a, b) / Math.max(a, b);
 };
 
 const getDuplicateMeta = (item) => {
-const mime = String(item && item.mime_type || '').toLowerCase();
-const type = mime.startsWith('video') ? 'video' : mime.startsWith('image') ? 'image' : 'other';
+const type = getDupMediaKind(item) || 'other';
 const name = normalizeDuplicateMetaName(item && item.name);
 const extMatch = String(item && item.name || '').match(/\.([a-z0-9]{1,8})$/i);
 return {
@@ -26569,7 +26582,7 @@ setStageProgress('hash', 1, 1, 1, 1);
 
 if (isRunningFn() && cfg.video) {
 const simCandidates = candidates
-    .filter(i => String(i && i.mime_type || '').toLowerCase().startsWith('video') && !assigned.has(i.id))
+    .filter(i => getDupMediaKind(i) === 'video' && !assigned.has(i.id))
     .map(getDuplicateMeta)
     .filter(meta => meta.duration > 0);
 const totalCount = simCandidates.length;
@@ -26701,19 +26714,14 @@ return finalResult;
 };
 
 const remainingItems = candidates.filter(i => !assigned.has(i.id));
-const getTypeGroup = (mime) => {
-if (!mime) return 'other';
-if (mime.startsWith('video')) return 'video';
-if (mime.startsWith('image')) return 'image';
-return 'other';
-};
+const getTypeGroup = (item) => getDupMediaKind(item) || 'other';
 
 const typeNameMap = new Map();
 let nameBuildProcessed = 0;
 const nameBuildTotal = remainingItems.length;
 
 for (const item of remainingItems) {
-const tGroup = getTypeGroup(item.mime_type);
+const tGroup = getTypeGroup(item);
 const cleaned = cleanNameAd(item.name);
 if (cleaned) {
 const key = tGroup + '|' + cleaned;
@@ -26803,7 +26811,7 @@ if (!(size > 0)) continue;
 const name = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'));
 if (!name) continue;
 const numbers = (name.match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|');
-const key = getTypeGroup(item.mime_type) + '|' + numbers;
+const key = getTypeGroup(item) + '|' + numbers;
 if (!fuzzyBuckets.has(key)) fuzzyBuckets.set(key, []);
 fuzzyBuckets.get(key).push({ item, size, name, grams: duplicateNameBigrams(name) });
 }
@@ -26856,7 +26864,7 @@ const titleParts = (name) => {
 };
 const regrouped = [];
 for (const group of groups) {
-    if (group.type === L.tag_hash || !group.ids.every(id => String(itemsById.get(id)?.mime_type || '').startsWith('video/'))) {
+    if (group.type === L.tag_hash || !group.ids.every(id => getDupMediaKind(itemsById.get(id)) === 'video')) {
         regrouped.push(group);
         continue;
     }
@@ -29113,10 +29121,11 @@ precomputedDup.dupReasons.forEach((v, k) => S.dupReasons.set(k, v));
 }
 } else {
 let candidates = S.display.filter(i => {
-if (!i.mime_type) return false;
-const isVideo = i.mime_type.startsWith('video');
-const isImage = i.mime_type.startsWith('image');
-const isOther = !isVideo && !isImage;
+const kind = getDupMediaKind(i);
+if (!kind) return false;
+const isVideo = kind === 'video';
+const isImage = kind === 'image';
+const isOther = kind === 'other';
 if (isVideo && cfg.video) return true;
 if (isImage && cfg.image) return true;
 if (isOther && cfg.other) return true;
@@ -58497,10 +58506,11 @@ await sleep(20);
 
 S.dupReasons.clear();
 const tempDupCandidates = tempItems.filter(i => {
-if (!i.mime_type) return false;
-const isVideo = i.mime_type.startsWith('video');
-const isImage = i.mime_type.startsWith('image');
-const isOther = !isVideo && !isImage;
+const kind = getDupMediaKind(i);
+if (!kind) return false;
+const isVideo = kind === 'video';
+const isImage = kind === 'image';
+const isOther = kind === 'other';
 if (isVideo && tempDupCfg.video) return true;
 if (isImage && tempDupCfg.image) return true;
 if (isOther && tempDupCfg.other) return true;
