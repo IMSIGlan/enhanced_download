@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.8
+// @version            5.3.0.9
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -26782,6 +26782,62 @@ if (!isRunningFn()) break;
 setStageProgress('name', i + 1, typeEntries.length, 0.7, 1);
 await sleep(0);
 }
+}
+
+if (!isRunningFn()) return groups;
+
+// Fuzzy name pass: files left over whose names are similar (with identical numbers) and sizes are close.
+// e.g. "Title 3A" / "Title 3B" / "Title 3C" group together, but "Ep 01" / "Ep 02" do not.
+const fuzzyNameLimit = strictness === 'loose' ? 0.70 : 0.78;
+const fuzzyGramSimilarity = (left, right) => {
+if (!left.size || !right.size) return 0;
+let common = 0;
+left.forEach(token => { if (right.has(token)) common++; });
+return (2 * common) / (left.size + right.size);
+};
+const fuzzyBuckets = new Map();
+for (const item of candidates) {
+if (assigned.has(item.id)) continue;
+const size = Number(item.size || 0);
+if (!(size > 0)) continue;
+const name = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'));
+if (!name) continue;
+const numbers = (name.match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|');
+const key = getTypeGroup(item.mime_type) + '|' + numbers;
+if (!fuzzyBuckets.has(key)) fuzzyBuckets.set(key, []);
+fuzzyBuckets.get(key).push({ item, size, name, grams: duplicateNameBigrams(name) });
+}
+let fuzzyProcessed = 0;
+for (const entries of fuzzyBuckets.values()) {
+if (entries.length < 2) continue;
+entries.sort((a, b) => a.size - b.size);
+const used = new Set();
+for (let i = 0; i < entries.length; i++) {
+if (used.has(i)) continue;
+const group = [i];
+for (let j = i + 1; j < entries.length; j++) {
+    if (1 - entries[i].size / entries[j].size > duplicateProfile.sizeDifferenceLimit) break;
+    if (used.has(j)) continue;
+    const canJoin = group.every(m => {
+        const member = entries[m];
+        const target = entries[j];
+        if (member.name !== target.name && fuzzyGramSimilarity(member.grams, target.grams) < fuzzyNameLimit) return false;
+        return (1 - Math.min(member.size, target.size) / Math.max(member.size, target.size)) <= duplicateProfile.sizeDifferenceLimit;
+    });
+    if (canJoin) group.push(j);
+}
+if (group.length > 1) {
+    group.forEach(index => used.add(index));
+    const ids = group.map(index => entries[index].item.id);
+    ids.forEach(id => { assigned.add(id); S.dupReasons.set(id, L.tag_name); });
+    groups.push({ ids, type: L.tag_name });
+}
+if (++fuzzyProcessed % 200 === 0) {
+    if (!isRunningFn()) break;
+    await sleep(0);
+}
+}
+if (!isRunningFn()) break;
 }
 
 if (!isRunningFn()) return groups;
