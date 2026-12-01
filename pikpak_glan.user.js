@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.10
+// @version            5.3.0.11
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -26794,7 +26794,7 @@ await sleep(0);
 
 if (!isRunningFn()) return groups;
 
-// Fuzzy name pass: files left over whose names are similar (with identical numbers) and sizes are close.
+// Fuzzy name pass: files left over whose names are similar (with identical numbers), regardless of size/duration.
 // e.g. "Title 3A" / "Title 3B" / "Title 3C" group together, but "Ep 01" / "Ep 02" do not.
 const fuzzyNameLimit = strictness === 'loose' ? 0.70 : 0.78;
 const fuzzyGramSimilarity = (left, right) => {
@@ -26806,31 +26806,31 @@ return (2 * common) / (left.size + right.size);
 const fuzzyBuckets = new Map();
 for (const item of candidates) {
 if (assigned.has(item.id)) continue;
-const size = Number(item.size || 0);
-if (!(size > 0)) continue;
 const name = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'));
 if (!name) continue;
-const numbers = (name.match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|');
+// Quality tags (1080p, 4k, x264, 60fps, 10bit ...) are not part of the title's numbering.
+const numbers = (name.replace(/\b(?:\d{3,4}[pi]|\d{1,2}k|[xh]\.?26[45]|\d{2,3}fps|\d{1,2}bit)\b/gi, ' ').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|');
 const key = getTypeGroup(item) + '|' + numbers;
 if (!fuzzyBuckets.has(key)) fuzzyBuckets.set(key, []);
-fuzzyBuckets.get(key).push({ item, size, name, grams: duplicateNameBigrams(name) });
+fuzzyBuckets.get(key).push({ item, name, grams: duplicateNameBigrams(name) });
 }
 let fuzzyProcessed = 0;
 for (const entries of fuzzyBuckets.values()) {
 if (entries.length < 2) continue;
-entries.sort((a, b) => a.size - b.size);
+// Sorted by bigram count: once the count ratio drops below this bound, the similarity cannot reach the limit.
+entries.sort((a, b) => a.grams.size - b.grams.size);
+const fuzzyLengthBound = fuzzyNameLimit / (2 - fuzzyNameLimit);
 const used = new Set();
 for (let i = 0; i < entries.length; i++) {
 if (used.has(i)) continue;
 const group = [i];
 for (let j = i + 1; j < entries.length; j++) {
-    if (1 - entries[i].size / entries[j].size > duplicateProfile.sizeDifferenceLimit) break;
+    if (entries[i].grams.size / Math.max(1, entries[j].grams.size) < fuzzyLengthBound) break;
     if (used.has(j)) continue;
     const canJoin = group.every(m => {
         const member = entries[m];
         const target = entries[j];
-        if (member.name !== target.name && fuzzyGramSimilarity(member.grams, target.grams) < fuzzyNameLimit) return false;
-        return (1 - Math.min(member.size, target.size) / Math.max(member.size, target.size)) <= duplicateProfile.sizeDifferenceLimit;
+        return member.name === target.name || fuzzyGramSimilarity(member.grams, target.grams) >= fuzzyNameLimit;
     });
     if (canJoin) group.push(j);
 }
@@ -26860,7 +26860,7 @@ const itemsById = new Map(candidates.map(item => [item.id, item]));
 const titleParts = (name) => {
     const raw = String(name || '').normalize('NFKC');
     const title = normalizeDuplicateMetaName(raw.replace(/#[^#\s.()[\]{}\u3010\u3011\uff08\uff09]+/gu, ' '));
-    return { title, numbers: (title.match(/\d+/g) || []).join('|') };
+    return { title, numbers: (title.replace(/\b(?:\d{3,4}[pi]|\d{1,2}k|[xh]\.?26[45]|\d{2,3}fps|\d{1,2}bit)\b/gi, ' ').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|') };
 };
 const regrouped = [];
 for (const group of groups) {
