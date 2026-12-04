@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.13
+// @version            5.3.0.14
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -188,6 +188,7 @@ entries: [
 { key: 'pk_blur_thumb', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_blur_scope', type: 'enum', defaultValue: 'off', localLimit: { allowed: ['off', 'list', 'grid', 'both'], maxLen: 16 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_hide_button_text', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
+{ key: 'pk_analyze_sim_top_only', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_analyze_top_only', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_comic_mode', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_suppress_global_warn', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
@@ -233,6 +234,8 @@ entries: [
 { key: 'pk_dl_filter_size_unit', type: 'enum', defaultValue: 'MB', localLimit: { allowed: ['B', 'KB', 'MB', 'GB', 'TB'], maxLen: 8 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'groupLocalDefaultOnly' },
 { key: 'pk_search_engine', type: 'enum', defaultValue: 'google', localLimit: { allowed: ['google', 'yandex', 'saucenao', 'tracemoe'], maxLen: 32 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_search_share_phrase_prompt', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
+{ key: 'pk_dup_name_sim', type: 'number', defaultValue: 0.85, localLimit: { min: 0.3, max: 1 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
+{ key: 'pk_dup_num_variants', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_dup_strictness', type: 'enum', defaultValue: 'strict', localLimit: { allowed: ['strict', 'normal', 'loose'], maxLen: 32 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_dup_fuzzy_name', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_expired_shares', type: 'jsonArray', defaultValue: '[]', localLimit: { maxItems: 500, preferredItems: 50, maxFieldLen: 512, maxSize: 64 * CONFIG_SIZE.KB, keepRecent: true }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'dedupeByShare' },
@@ -11087,7 +11090,8 @@ return text;
 }
 
 async function coreRecursiveEngine(roots, options) {
-const { signal, onFile, onFolder, onFolderError, onProgress, preferFresh = false, listFolder = null, maxRetries = Infinity, background = false } = options;
+const { signal, onFile, onFolder, onFolderError, onProgress, preferFresh: pkPreferFresh0 = false, listFolder = null, maxRetries = Infinity, background = false } = options;
+const preferFresh = pkPreferFresh0 || window._glanForceFresh === 1;
 const L = getStrings();
 
 let queue = [...roots];
@@ -17068,6 +17072,7 @@ dupCfg.video ? 'video1' : 'video0',
 dupCfg.image ? 'image1' : 'image0',
 dupCfg.other ? 'other1' : 'other0',
 gmGet('pk_dup_strictness', 'strict'),
+String(gmGet('pk_dup_name_sim', 0.85)) + (gmGet('pk_dup_fuzzy_name', true) ? 'n1' : 'n0') + (gmGet('pk_dup_num_variants', false) ? 'v1' : 'v0'),
 gmGet('pk_analyze_last_algo', ''),
 gmGet('pk_analyze_last_sim', ''),
 invertChk && invertChk.checked ? 'inv1' : 'inv0',
@@ -26584,307 +26589,155 @@ if (!isRunningFn()) return groups;
 setStageProgress('hash', 1, 1, 1, 1);
 }
 
-if (isRunningFn() && cfg.video) {
-const simCandidates = candidates
-    .filter(i => getDupMediaKind(i) === 'video' && !assigned.has(i.id))
-    .map(getDuplicateMeta)
-    .filter(meta => meta.duration > 0);
-const totalCount = simCandidates.length;
-const bucketSizeSeconds = 2;
-const durationBuckets = new Map();
-const pairMatches = new Map();
-
-simCandidates.forEach((meta, index) => {
-const bucketKey = Math.floor(meta.duration / bucketSizeSeconds);
-if (!durationBuckets.has(bucketKey)) durationBuckets.set(bucketKey, []);
-durationBuckets.get(bucketKey).push(index);
-pairMatches.set(index, new Set());
-});
-
-let processedCount = 0;
-for (let i = 0; i < totalCount; i++) {
-const meta = simCandidates[i];
-const tolerance = getDuplicateDurationTolerance(meta.duration);
-const minBucket = Math.floor(Math.max(0, meta.duration - tolerance) / bucketSizeSeconds);
-const maxBucket = Math.floor((meta.duration + tolerance) / bucketSizeSeconds);
-
-for (let bucketKey = minBucket; bucketKey <= maxBucket; bucketKey++) {
-const bucket = durationBuckets.get(bucketKey);
-if (!bucket) continue;
-for (const j of bucket) {
-    if (j <= i) continue;
-    const result = compareDuplicateMetadata(meta, simCandidates[j]);
-    if (!result.matched) continue;
-    pairMatches.get(i).add(j);
-    pairMatches.get(j).add(i);
-}
-}
-
-processedCount++;
-if (processedCount % 200 === 0) {
-    if (!isRunningFn()) break;
-    setStageProgress('video', processedCount, totalCount);
-    await sleep(0);
-}
-}
-
-const videoGroups = [];
-const videoAssigned = new Set();
-for (let i = 0; i < totalCount; i++) {
-if (videoAssigned.has(i)) continue;
-const group = [i];
-const neighbours = Array.from(pairMatches.get(i) || []).sort((a, b) => {
-    const aScore = compareDuplicateMetadata(simCandidates[i], simCandidates[a]).score || 0;
-    const bScore = compareDuplicateMetadata(simCandidates[i], simCandidates[b]).score || 0;
-    return bScore - aScore;
-});
-
-for (const j of neighbours) {
-    if (videoAssigned.has(j)) continue;
-    const canJoin = group.every(memberIndex => pairMatches.get(memberIndex)?.has(j));
-    if (canJoin) group.push(j);
-}
-
-if (group.length > 1) {
-    group.forEach(index => videoAssigned.add(index));
-    const ids = group.map(index => simCandidates[index].id);
-    ids.forEach(id => { assigned.add(id); S.dupReasons.set(id, L.tag_sim); });
-    groups.push({ ids, type: L.tag_sim });
-}
-}
-
-if (!isRunningFn()) return groups;
-setStageProgress('video', totalCount, totalCount);
-}
-
+// ---- glan: tiered similarity matching (name score = Dice over per-token bigrams, order-insensitive) ----
+if (cfg.video) setStageProgress('video', 1, 1);
 if (isRunningFn()) {
-const cleanNameAd = (oldName) => {
-let cleanName = oldName;
-cleanName = cleanName.replace(/^【[^】]+】 *[-_.]? */, '');
-cleanName = cleanName.replace(/^[a-z0-9-]+[.](?:com|net|org|cc|xyz|vip|top|la) +/i, '');
-const adKw = "(?:[.]com|[.]net|[.]org|[.]cc|[.]xyz|[.]vip|[.]top|[.]la|2048|www[.])";
-const atRegex = new RegExp('^.*?' + adKw + '.*?(?:@|--+|_\\\\s)', 'i');
-cleanName = cleanName.replace(atRegex, '');
-const hyphenRegex = new RegExp('^[a-z0-9.-]+' + adKw + '-', 'i');
-cleanName = cleanName.replace(hyphenRegex, '');
-cleanName = cleanName.replace(/^(?:精品加群|福利合集)[0-9]+[-_]+ */, '');
-cleanName = cleanName.replace(/^[-_. ,，:：;；\p{Extended_Pictographic}]+/u, '');
-
-const pairs = [['【','】'], ['[',']'], ['《','》'],['<','>'], ['（','）'],['(',')'], ['{','}']];
-pairs.forEach(([L_char, R_char]) => {
-const idxR_Fix = cleanName.indexOf(R_char);
-const idxL_Check = cleanName.indexOf(L_char);
-if (idxR_Fix > 0 && idxR_Fix <= 10 && (idxL_Check === -1 || idxL_Check > idxR_Fix)) {
-cleanName = L_char + cleanName;
-}
-const chars = cleanName.split('');
-const stack =[];
-const toRemove = new Set();
-for (let i = 0; i < chars.length; i++) {
-const c = chars[i];
-if (c === L_char) {
-    stack.push(i);
-} else if (c === R_char) {
-    if (stack.length > 0) stack.pop();
-    else toRemove.add(i);
-}
-}
-stack.forEach(i => toRemove.add(i));
-if (toRemove.size > 0) {
-cleanName = chars.filter((_, i) => !toRemove.has(i)).join('');
-}
-});
-
-const quoteCount = (cleanName.match(/'/g) || []).length;
-if (quoteCount % 2 !== 0) cleanName = cleanName.replace(/'/, '');
-
-let result = cleanName.trim();
-const lastDot = result.lastIndexOf('.');
-if (lastDot > 0) result = result.substring(0, lastDot);
-
-result = result
-.replace(/\s*[-_ .．。]*\s*(?:\(\s*\d+\s*\)|（\s*\d+\s*）|\[\s*\d+\s*\]|【\s*\d+\s*】)\s*$/u, '')
-.replace(/\s*(?:[-_ .．。]*\s*)?(?:副本|复制|拷贝|拷貝|コピー|複製|복사본|사본|복사)\s*(?:\d+|\(\s*\d+\s*\)|（\s*\d+\s*）|\[\s*\d+\s*\]|【\s*\d+\s*】)?\s*$/u, '')
-.replace(/\s*[-_ .．。]+\s*(?:copy|duplicate|dup|salinan|salin|duplikat)\s*(?:\d+|\(\s*\d+\s*\)|（\s*\d+\s*）|\[\s*\d+\s*\]|【\s*\d+\s*】)?\s*$/i, '')
-.trim();
-
-let finalResult = result ? result.toLowerCase() : oldName.replace(/\.[^/.]+$/, "").toLowerCase().trim();
-
-if (strictness === 'loose') {
-finalResult = finalResult.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
-}
-
-return finalResult;
+const pkTh = Math.max(0.3, Math.min(1, Number(gmGet('pk_dup_name_sim', 0.85)) || 0.85));
+const pkAllowNum = !!cfg.numberVariants;
+const pkNameOnly = !!cfg.nameOnly;
+const pkKo = getLang() === 'ko';
+const PK_T_NEAR = 1, PK_T_ENC = 2, PK_T_NAME = 3;
+const pkTierLabel = {
+    1: pkKo ? '거의 동일' : 'Near identical',
+    2: pkKo ? '같은 영상·다른 인코딩' : 'Same video, other encode',
+    3: pkKo ? '이름 유사' : 'Similar name'
 };
-
-const remainingItems = candidates.filter(i => !assigned.has(i.id));
-const getTypeGroup = (item) => getDupMediaKind(item) || 'other';
-
-const typeNameMap = new Map();
-let nameBuildProcessed = 0;
-const nameBuildTotal = remainingItems.length;
-
-for (const item of remainingItems) {
-const tGroup = getTypeGroup(item);
-const cleaned = cleanNameAd(item.name);
-if (cleaned) {
-const key = tGroup + '|' + cleaned;
-if (!typeNameMap.has(key)) typeNameMap.set(key,[]);
-typeNameMap.get(key).push(item);
-}
-
-nameBuildProcessed++;
-if (nameBuildProcessed % 500 === 0) {
-if (!isRunningFn()) break;
-setStageProgress('name', nameBuildProcessed, nameBuildTotal, 0, 0.7);
-await sleep(0);
-}
-}
-
-if (!isRunningFn()) return groups;
-
-const typeEntries = Array.from(typeNameMap.entries());
-
-for (let i = 0; i < typeEntries.length; i++) {
-const [key, items] = typeEntries[i];
-if (items.length > 1) {
-const sortedForAlgo = [...items].sort((a, b) => parseInt(a.size || 0) - parseInt(b.size || 0));
-let currentGroup = [sortedForAlgo[0]];
-const tempGroups =[];
-
-for (let j = 1; j < sortedForAlgo.length; j++) {
-const target = sortedForAlgo[j];
-const targetMeta = getDuplicateMeta(target);
-const isMatch = currentGroup.every(member => {
-    const memberMeta = getDuplicateMeta(member);
-    const memberSize = Number(memberMeta.size || 0);
-    const targetSize = Number(targetMeta.size || 0);
-
-    if (memberMeta.type === 'video' && memberMeta.duration > 0 && targetMeta.duration > 0) {
-        const tolerance = Math.min(
-            getDuplicateDurationTolerance(memberMeta.duration),
-            getDuplicateDurationTolerance(targetMeta.duration)
-        );
-        if (Math.abs(memberMeta.duration - targetMeta.duration) > tolerance) return false;
+const pkNumLabel = pkKo ? '번호만 다름' : 'Numbers differ';
+const pkDurTol = (d) => Math.min(60, Math.max(3, d * 0.03));
+const pkIsNum = (t) => /^\p{N}+$/u.test(t);
+const pkTokens = (raw) => {
+    let s = normalizeDuplicateMetaName(String(raw || '').normalize('NFKC'));
+    s = s.replace(/[^\p{L}\p{N}]+/gu, ' ');
+    s = s.replace(/(\p{L})(?=\p{N})/gu, '$1 ').replace(/(\p{N})(?=\p{L})/gu, '$1 ');
+    return s.split(' ').filter(Boolean);
+};
+const pkInfo = candidates.filter(i => !assigned.has(i.id)).map(item => {
+    const toks = pkTokens(item.name);
+    const grams = new Set();
+    for (const t of toks) {
+        const cs = Array.from(t);
+        if (cs.length === 1) grams.add(t);
+        else for (let k = 0; k < cs.length - 1; k++) grams.add(cs[k] + cs[k + 1]);
     }
-
-    if (memberSize === 0 && targetSize === 0) return true;
-    if (!(memberSize > 0 && targetSize > 0)) return false;
-    const sizeSimilarity = duplicateSizeSimilarity(memberSize, targetSize);
-    return sizeSimilarity !== null && (1 - sizeSimilarity) <= duplicateProfile.sizeDifferenceLimit;
+    const qname = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'))
+        .replace(/\b(?:\d{3,4}[pi]|\d{1,2}k|[xh]\.?26[45]|\d{2,3}fps|\d{1,2}bit)\b/gi, ' ');
+    const nums = (qname.match(/\p{N}+/gu) || []).map(t => t.replace(/^0+(?=\d)/, ''));
+    return { item, meta: getDuplicateMeta(item), nums: nums.join('|'), grams: Array.from(grams) };
 });
 
-if (isMatch) currentGroup.push(target);
-else {
-    if (currentGroup.length > 1) tempGroups.push(currentGroup);
-    currentGroup = [target];
-}
-}
-if (currentGroup.length > 1) tempGroups.push(currentGroup);
-
-tempGroups.forEach(grp => {
-const ids = grp.map(i => i.id);
-ids.forEach(id => { assigned.add(id); S.dupReasons.set(id, L.tag_name); });
-groups.push({ ids: ids, type: L.tag_name });
-});
-}
-
-if ((i + 1) % 200 === 0) {
-if (!isRunningFn()) break;
-setStageProgress('name', i + 1, typeEntries.length, 0.7, 1);
-await sleep(0);
-}
-}
-
-if (!isRunningFn()) return groups;
-
-// Fuzzy name pass: files left over whose names are similar (with identical numbers), regardless of size/duration.
-// e.g. "Title 3A" / "Title 3B" / "Title 3C" group together, but "Ep 01" / "Ep 02" do not.
-const fuzzyGramSimilarity = (left, right) => {
-if (!left.size || !right.size) return 0;
-let common = 0;
-left.forEach(token => { if (right.has(token)) common++; });
-return (2 * common) / (left.size + right.size);
+const pkClassify = (A, B) => {
+    const a = A.meta, b = B.meta;
+    if (A.nums !== B.nums && !pkAllowNum) return 0;
+    const sizeSim = duplicateSizeSimilarity(a.size, b.size);
+    if (a.type === 'video' && a.duration > 0 && b.duration > 0 &&
+        Math.abs(a.duration - b.duration) <= Math.min(pkDurTol(a.duration), pkDurTol(b.duration))) {
+        return (sizeSim !== null && sizeSim >= 0.97) ? PK_T_NEAR : PK_T_ENC;
+    }
+    if (pkNameOnly) return PK_T_NAME;
+    if (a.type === 'video') return 0;
+    return (sizeSim !== null && sizeSim >= 0.9) ? PK_T_NAME : 0;
 };
-const fuzzyBuckets = new Map();
-if (cfg.fuzzyName !== false) for (const item of candidates) {
-if (assigned.has(item.id)) continue;
-const name = normalizeDuplicateMetaName(String(item.name || '').normalize('NFKC'));
-if (!name) continue;
-// Quality tags (1080p, 4k, x264, 60fps, 10bit ...) are not part of the title's numbering.
-const numbers = (name.replace(/\b(?:\d{3,4}[pi]|\d{1,2}k|[xh]\.?26[45]|\d{2,3}fps|\d{1,2}bit)\b/gi, ' ').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|');
-const key = getTypeGroup(item) + '|' + numbers;
-if (!fuzzyBuckets.has(key)) fuzzyBuckets.set(key, []);
-fuzzyBuckets.get(key).push({ item, name, grams: duplicateNameBigrams(name) });
-}
-let fuzzyProcessed = 0;
-for (const entries of fuzzyBuckets.values()) {
-if (entries.length < 2) continue;
-// Sorted by bigram count: once the count ratio drops below this bound, the similarity cannot reach the limit.
-entries.sort((a, b) => a.grams.size - b.grams.size);
-const fuzzyLengthBound = fuzzyNameLimit / (2 - fuzzyNameLimit);
-const used = new Set();
-for (let i = 0; i < entries.length; i++) {
-if (used.has(i)) continue;
-const group = [i];
-for (let j = i + 1; j < entries.length; j++) {
-    if (entries[i].grams.size / Math.max(1, entries[j].grams.size) < fuzzyLengthBound) break;
-    if (used.has(j)) continue;
-    const canJoin = group.every(m => {
-        const member = entries[m];
-        const target = entries[j];
-        return member.name === target.name || fuzzyGramSimilarity(member.grams, target.grams) >= fuzzyNameLimit;
-    });
-    if (canJoin) group.push(j);
-}
-if (group.length > 1) {
-    group.forEach(index => used.add(index));
-    const ids = group.map(index => entries[index].item.id);
-    ids.forEach(id => { assigned.add(id); S.dupReasons.set(id, L.tag_name); });
-    groups.push({ ids, type: L.tag_name });
-}
-if (++fuzzyProcessed % 200 === 0) {
-    if (!isRunningFn()) break;
-    await sleep(0);
-}
-}
-if (!isRunningFn()) break;
-}
 
+const pkAdj = new Map();
+const pkAddEdge = (i, j, tier, score) => {
+    if (!pkAdj.has(i)) pkAdj.set(i, new Map());
+    if (!pkAdj.has(j)) pkAdj.set(j, new Map());
+    pkAdj.get(i).set(j, { tier, score });
+    pkAdj.get(j).set(i, { tier, score });
+};
+
+const pkByType = new Map();
+pkInfo.forEach((x, idx) => {
+    if (!x.grams.length) return;
+    if (!pkByType.has(x.meta.type)) pkByType.set(x.meta.type, []);
+    pkByType.get(x.meta.type).push(idx);
+});
+const pkCounter = new Int32Array(pkInfo.length);
+let pkDone = 0;
+for (const idxs of pkByType.values()) {
+    const post = new Map();
+    for (const i of idxs) for (const g of pkInfo[i].grams) {
+        if (!post.has(g)) post.set(g, []);
+        post.get(g).push(i);
+    }
+    const cursor = new Map();
+    for (const i of idxs) {
+        const A = pkInfo[i];
+        const touched = [];
+        for (const g of A.grams) {
+            const list = post.get(g);
+            const pos = cursor.get(g) || 0;
+            cursor.set(g, pos + 1);
+            for (let p = pos + 1; p < list.length; p++) {
+                const j = list[p];
+                if (pkCounter[j] === 0) touched.push(j);
+                pkCounter[j]++;
+            }
+        }
+        for (const j of touched) {
+            const c = pkCounter[j];
+            pkCounter[j] = 0;
+            const B = pkInfo[j];
+            const score = (2 * c) / (A.grams.length + B.grams.length);
+            if (score < pkTh - 1e-9) continue;
+            const tier = pkClassify(A, B);
+            if (tier) pkAddEdge(i, j, tier, score);
+        }
+        pkDone++;
+        if (pkDone % 200 === 0) {
+            if (!isRunningFn()) break;
+            setStageProgress('name', pkDone, pkInfo.length, 0, 0.9);
+            await sleep(0);
+        }
+    }
+    if (!isRunningFn()) break;
+}
 if (!isRunningFn()) return groups;
+
+// complete linkage: every pair inside a group must match; group label = weakest pair's tier
+const pkUsed = new Set();
+const pkBest = (i) => { let m = 0; pkAdj.get(i).forEach(e => { if (e.score > m) m = e.score; }); return m; };
+const pkNodes = Array.from(pkAdj.keys()).sort((x, y) => pkBest(y) - pkBest(x));
+{
+    for (const i of pkNodes) {
+        if (pkUsed.has(i)) continue;
+        const neighbours = Array.from(pkAdj.get(i).entries())
+            .filter(([j]) => !pkUsed.has(j))
+            .sort((p, q) => (p[1].tier - q[1].tier) || (q[1].score - p[1].score))
+            .map(([j]) => j);
+        if (!neighbours.length) continue;
+        const group = [i];
+        for (const j of neighbours) {
+            if (group.every(mm => pkAdj.get(mm).has(j))) group.push(j);
+        }
+        if (group.length < 2) continue;
+        let minScore = 1, T = PK_T_NEAR;
+        for (let x = 0; x < group.length; x++) for (let y = x + 1; y < group.length; y++) {
+            const e = pkAdj.get(group[x]).get(group[y]);
+            minScore = Math.min(minScore, e.score);
+            T = Math.max(T, e.tier);
+        }
+        group.forEach(idx => pkUsed.add(idx));
+        const items = group.map(idx => pkInfo[idx]);
+        const numSet = Array.from(new Set(items.map(x => x.nums)));
+        const type = T === PK_T_NAME ? L.tag_name : L.tag_sim;
+        const parts = [pkTierLabel[T]];
+        if (T !== PK_T_NAME || items[0].meta.type === 'video') {
+            const dur = items[0].meta.duration;
+            if (dur > 0) parts.push(fmtDur(dur));
+        }
+        if (numSet.length > 1) parts.push(pkNumLabel + ' (' + numSet.map(n => n ? n.replace(/\|/g, ' ') : '없음').slice(0, 4).join(' / ') + (numSet.length > 4 ? ' …' : '') + ')');
+        parts.push((pkKo ? '유사도 ' : 'sim ') + minScore.toFixed(2));
+        const ids = items.map(x => x.item.id);
+        ids.forEach(id => { assigned.add(id); S.dupReasons.set(id, type); });
+        groups.push({ ids, type, pkTier: T, pkFeature: parts.join(' · ') });
+    }
+}
 setStageProgress('name', 1, 1, 1, 1);
 }
 
 setDupProgress(100);
-if (!cfg.matchCostumeVersions || !cfg.video) return groups;
-
-// Regroup the original candidates by their main titles, keeping unmatched items visible.
-const itemsById = new Map(candidates.map(item => [item.id, item]));
-const titleParts = (name) => {
-    const raw = String(name || '').normalize('NFKC');
-    const title = normalizeDuplicateMetaName(raw.replace(/#[^#\s.()[\]{}\u3010\u3011\uff08\uff09]+/gu, ' '));
-    return { title, numbers: (title.replace(/\b(?:\d{3,4}[pi]|\d{1,2}k|[xh]\.?26[45]|\d{2,3}fps|\d{1,2}bit)\b/gi, ' ').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).join('|') };
-};
-const regrouped = [];
-for (const group of groups) {
-    if (group.type === L.tag_hash || !group.ids.every(id => getDupMediaKind(itemsById.get(id)) === 'video')) {
-        regrouped.push(group);
-        continue;
-    }
-    const titleGroups = [];
-    for (const id of group.ids) {
-        const part = { id, ...titleParts(itemsById.get(id).name) };
-        const matches = titleGroups.filter(parts => parts.every(other =>
-            part.numbers === other.numbers && duplicateNameSimilarity(part.title, other.title) >= (cfg.fuzzyName !== false ? Math.min(0.78, fuzzyNameLimit) : 0.78)
-        ));
-        if (matches.length === 1) matches[0].push(part);
-        else titleGroups.push([part]);
-    }
-    for (const parts of titleGroups) {
-        regrouped.push({ ...group, ids: parts.map(part => part.id), splitByTitle: true });
-    }
-}
-return regrouped;
+return groups;
 };
 
 function buildDuplicateBucketsFromGroups(groups, sourceItems) {
@@ -29763,6 +29616,15 @@ let groupsToRender = [];
 if (showHash) groupsToRender.push(...dupBuckets.hash);
 if (showSim) groupsToRender.push(...dupBuckets.sim);
 if (showName) groupsToRender.push(...dupBuckets.name);
+{
+    const pkWaste = (g) => {
+        let sum = 0, max = 0;
+        for (const id of g.ids) { const it = itemMap.get(id); const sz = it ? Number(it.size || 0) : 0; sum += sz; if (sz > max) max = sz; }
+        return sum - max;
+    };
+    const pkW = new Map(groupsToRender.map(g => [g, pkWaste(g)]));
+    groupsToRender.sort((a, b) => pkW.get(b) - pkW.get(a));
+}
 
 if (S.pinnedDupPath) {
 const pinnedGroups = [];
@@ -29854,6 +29716,8 @@ featureStr = `[ ${dur > 0 ? fmtDur(dur) : '--:--'} ] `;
 } else if (g.type === L.tag_name) {
 featureStr = `[ ${L.tag_name_short} ] `;
 }
+if (g.pkFeature) featureStr = `[ ${g.pkFeature} ] `;
+else if (g.type === L.tag_hash) featureStr = `[ ${getLang() === 'ko' ? '완전 동일' : 'Identical'} · ${fmtSize(firstItem.size)} ] `;
 }
 
 const baseName = firstItem ? (g.type === L.tag_name ? firstItem.name.replace(/\.[^/.]+$/, "") : firstItem.name) : `${L.str_group} ${gIdx}`;
@@ -40152,6 +40016,7 @@ cfg.video ? 'video1' : 'video0',
 cfg.image ? 'image1' : 'image0',
 cfg.other ? 'other1' : 'other0',
 gmGet('pk_dup_strictness', 'strict'),
+String(gmGet('pk_dup_name_sim', 0.85)) + (gmGet('pk_dup_fuzzy_name', true) ? 'n1' : 'n0') + (gmGet('pk_dup_num_variants', false) ? 'v1' : 'v0'),
 S.pinnedDupPath || '',
 invertChk && invertChk.checked ? 'inv1' : 'inv0',
 includePath
@@ -57887,6 +57752,8 @@ syncLocalUploadVisibility();
 
 try {
 let skipRecursiveWalk = false;
+window._glanForceFresh = window._glanForceReq ? 1 : 0;
+window._glanForceReq = false;
 if (window.pkGlobalIndex) {
 if (isSyncOnly && !isPartialScan) {
 const fullIndexResult = await window.pkGlobalIndex.ensureFull({
@@ -57918,6 +57785,7 @@ throw error;
 }
 }
 
+if (window.pkGlobalIndex) window._glanForceFresh = 0; else setTimeout(() => { window._glanForceFresh = 0; }, 0);
 if (!skipRecursiveWalk) await coreRecursiveEngine(rootNodes, {
 signal: signal,
 onFile: (f, parent) => {
@@ -58122,6 +57990,11 @@ const m = showLargeModal(`
 <div style="position:absolute; top:0; transform:translateY(-50%); left:10px; background:var(--pk-bg); padding:0 5px; font-size:11px; color:var(--pk-pri); font-weight:bold; line-height:1; white-space:nowrap;">${L.lbl_keyword_filter}</div>
 </div>
 
+<label style="display:flex; align-items:center; gap:6px; margin:-8px 0 18px; font-size:13px; color:var(--pk-fg); cursor:pointer; user-select:none;">
+    <input type="checkbox" id="sc_force" style="accent-color:var(--pk-pri); margin:0;">
+    캐시 무시하고 모든 파일 다시 검사 (지운 뒤 용량 갱신용, 느림)
+</label>
+
 <div class="pk-file-analysis-range" style="display:flex; align-items:center; gap:10px; margin-bottom:25px;">
 <div style="flex:1; position:relative;">
     <input type="text" inputmode="numeric" id="sc_val_min" value="${lastMin === 0 ? '' : lastMin}" placeholder="0" maxlength="${CONF.numericFilterInputMaxLen}"
@@ -58186,23 +58059,25 @@ const m = showLargeModal(`
     <span class="pk-file-analysis-option-text" style="font-size:14px; color:var(--pk-fg); font-weight:600; user-select:none;">${L.label_dup_other}</span>
 </label>
 </div>
-<label for="scan_costume_versions" class="pk-file-analysis-option-label"
-       style="display:flex; align-items:center; min-height:44px; padding:0 15px; cursor:pointer;">
-    <input type="checkbox" id="scan_costume_versions" style="margin-right:12px; accent-color:var(--pk-pri);">
-    <span class="pk-file-analysis-option-text">${getLang() === 'ko' ? '의상 차이 무시 (제목 기준)' : 'Ignore outfit variants (match by title)'}</span>
-</label>
-<label for="scan_fuzzy_name" class="pk-file-analysis-option-label"
-       style="display:flex; align-items:center; min-height:44px; padding:0 15px; cursor:pointer;">
+<label for="scan_fuzzy_name" class="pk-file-analysis-option-label" style="display:flex; align-items:center; min-height:36px; padding:0 15px; cursor:pointer;">
     <input type="checkbox" id="scan_fuzzy_name" ${gmGet('pk_dup_fuzzy_name', true) ? 'checked' : ''} style="margin-right:12px; accent-color:var(--pk-pri);">
-    <span class="pk-file-analysis-option-text">${getLang() === 'ko' ? '이름만 비슷해도 묶기 (크기·길이 무시, 번호는 같아야 함)' : 'Group similar names only (ignore size/length, numbers must match)'}</span>
+    <span class="pk-file-analysis-option-text">이름만 비슷해도 묶기 (재생시간·크기 무시)</span>
 </label>
-<div class="pk-custom-select" id="cs_sc_strict" style="margin-top:5px;">
-<div class="pk-select-label">${L.label_dup_strictness}</div>
-<div class="pk-select-trigger"><span id="txt_sc_strict">${currentStrict === 'loose' ? L.opt_loose : L.opt_strict}</span>${CONF.crumbIcons.down}</div>
-<div class="pk-select-menu pk-scroll">
-    <div class="pk-select-item ${currentStrict === 'strict' ? 'act' : ''}" data-val="strict">${L.opt_strict}</div>
-    <div class="pk-select-item ${currentStrict === 'loose' ? 'act' : ''}" data-val="loose">${L.opt_loose}</div>
-</div>
+<label for="scan_num_variants" class="pk-file-analysis-option-label" style="display:flex; align-items:center; min-height:36px; padding:0 15px; cursor:pointer;">
+    <input type="checkbox" id="scan_num_variants" ${gmGet('pk_dup_num_variants', false) ? 'checked' : ''} style="margin-right:12px; accent-color:var(--pk-pri);">
+    <span class="pk-file-analysis-option-text">숫자만 다른 이름도 묶기 (ALT1/ALT2, 1화/2화 등 → '번호만 다름' 표시)</span>
+</label>
+<div id="pk_sim_box" style="border:2px solid var(--pk-bd); border-radius:10px; padding:12px 15px; background:var(--pk-bg);">
+    <div style="display:flex; justify-content:space-between; align-items:center; font-size:14px; color:var(--pk-fg); font-weight:600;">
+        <span>이름 유사도 기준</span><span id="pk_sim_val" style="color:var(--pk-pri); font-variant-numeric:tabular-nums;">${Number(gmGet('pk_dup_name_sim', 0.85)).toFixed(2)}</span>
+    </div>
+    <input type="range" id="pk_sim_range" min="0.3" max="1" step="0.05" value="${Number(gmGet('pk_dup_name_sim', 0.85))}" style="width:100%; margin:10px 0 8px; accent-color:var(--pk-pri); cursor:pointer;">
+    <div style="display:flex; gap:8px;">
+        <button type="button" class="pk-btn pk-sim-preset" data-v="0.85" style="flex:1; height:30px; justify-content:center; font-size:12px;">0.85 엄격</button>
+        <button type="button" class="pk-btn pk-sim-preset" data-v="0.7" style="flex:1; height:30px; justify-content:center; font-size:12px;">0.70 보통</button>
+        <button type="button" class="pk-btn pk-sim-preset" data-v="0.5" style="flex:1; height:30px; justify-content:center; font-size:12px;">0.50 느슨</button>
+    </div>
+    <div style="margin-top:8px; font-size:12px; color:#888; line-height:1.5;">단어 순서는 무시하고 글자 조각이 얼마나 겹치는지로 계산합니다. 재생시간 허용 오차: 3% (최소 3초, 최대 60초)</div>
 </div>
 </div>
 
@@ -58286,25 +58161,22 @@ m.querySelector('#scan_image').checked = S.dupConfig.image;
 m.querySelector('#scan_other').checked = S.dupConfig.other;
 }
 
-const scStrictTrigger = m.querySelector('#cs_sc_strict .pk-select-trigger');
-const scStrictMenu = m.querySelector('#cs_sc_strict .pk-select-menu');
-const scStrictTxt = m.querySelector('#txt_sc_strict');
-
-scStrictTrigger.onclick = (e) => {
-e.stopPropagation();
-scStrictMenu.style.display = scStrictMenu.style.display === 'block' ? 'none' : 'block';
+const pkSimRange = m.querySelector('#pk_sim_range');
+const pkSimVal = m.querySelector('#pk_sim_val');
+const pkSimSync = () => {
+    const v = Number(pkSimRange.value);
+    pkSimVal.textContent = v.toFixed(2);
+    m.querySelectorAll('.pk-sim-preset').forEach(btn => {
+        const on = Math.abs(Number(btn.dataset.v) - v) < 0.001;
+        btn.style.borderColor = on ? 'var(--pk-pri)' : '';
+        btn.style.color = on ? 'var(--pk-pri)' : '';
+    });
 };
-
-m.querySelectorAll('#cs_sc_strict .pk-select-item').forEach(item => {
-item.onclick = (e) => {
-e.stopPropagation();
-m.querySelectorAll('#cs_sc_strict .pk-select-item').forEach(i => i.classList.remove('act'));
-item.classList.add('act');
-currentStrict = item.dataset.val;
-scStrictTxt.textContent = item.textContent;
-scStrictMenu.style.display = 'none';
-};
+pkSimRange.addEventListener('input', pkSimSync);
+m.querySelectorAll('.pk-sim-preset').forEach(btn => {
+    btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); pkSimRange.value = btn.dataset.v; pkSimSync(); };
 });
+pkSimSync();
 
 const saveScanInputs = () => {
 gmSet('pk_scan_last_min', parseInt(inpMin.value) || 0);
@@ -58312,6 +58184,9 @@ gmSet('pk_scan_last_max', inpMax.value.trim());
 gmSet('pk_scan_last_unit', currentUnit);
 gmSet('pk_scan_last_keyword', m.querySelector('#sc_keyword').value.trim());
 gmSet('pk_dup_strictness', currentStrict);
+gmSet('pk_dup_name_sim', Math.round(Number(m.querySelector('#pk_sim_range').value) * 100) / 100);
+gmSet('pk_dup_fuzzy_name', !!m.querySelector('#scan_fuzzy_name').checked);
+gmSet('pk_dup_num_variants', !!m.querySelector('#scan_num_variants').checked);
 };
 
 m.querySelector('#sc_cancel').onclick = () => { saveScanInputs(); m.remove(); };
@@ -58328,6 +58203,7 @@ m.querySelector('#sc_start').click();
 
 m.querySelector('#sc_start').onclick = async () => {
 const mode = m.querySelector('.pk-s-tab.act').dataset.val;
+{ const pkFEl = m.querySelector('#sc_force'); window._glanForceReq = mode === 'scan' && !!(pkFEl && pkFEl.checked); }
 
 saveScanInputs();
 
@@ -58406,7 +58282,8 @@ await runFlattenScanOperation(false, selectedTargets, false);
 } else {
 S.dupConfig = {
 video: m.querySelector('#scan_video').checked,
-matchCostumeVersions: m.querySelector('#scan_costume_versions').checked,
+nameOnly: m.querySelector('#scan_fuzzy_name').checked,
+numberVariants: m.querySelector('#scan_num_variants').checked,
 fuzzyName: m.querySelector('#scan_fuzzy_name').checked,
 image: m.querySelector('#scan_image').checked,
 other: m.querySelector('#scan_other').checked
@@ -59367,6 +59244,10 @@ const m = showLargeModal(`
     <input type="checkbox" id="an_top_only" ${gmGet('pk_analyze_top_only', true) ? 'checked' : ''} style="accent-color:var(--pk-pri); margin:0;">
     최상위 폴더만 표시 (현재 폴더의 바로 아래 폴더 / 선택한 폴더만)
 </label>
+<label style="display:flex; align-items:center; gap:6px; margin:-8px 0 18px; font-size:13px; color:var(--pk-fg); cursor:pointer; user-select:none;">
+    <input type="checkbox" id="an_force" style="accent-color:var(--pk-pri); margin:0;">
+    캐시 무시하고 모든 파일 다시 검사 (지운 뒤 용량 갱신용, 느림)
+</label>
 
 <div class="pk-folder-analysis-range" style="display:flex; align-items:center; gap:10px; margin-bottom:25px;">
     <div style="flex:1; position:relative;">
@@ -59404,6 +59285,10 @@ const m = showLargeModal(`
 
 <div id="ana_pane_similar" class="pk-folder-analysis-pane" style="display:none; flex-direction:column;">
 <div class="pk-folder-analysis-desc" style="font-size:13px; color:#888; margin-bottom:15px; line-height:1.5;">${anaSimTargetDesc}</div>
+<label style="display:flex; align-items:center; gap:6px; margin:0 0 15px; font-size:13px; color:var(--pk-fg); cursor:pointer; user-select:none;">
+    <input type="checkbox" id="an_sim_top_only" ${gmGet('pk_analyze_sim_top_only', true) ? 'checked' : ''} style="accent-color:var(--pk-pri); margin:0;">
+    최상위 폴더끼리만 비교 (현재 폴더의 바로 아래 폴더 / 선택한 폴더만)
+</label>
 <div class="pk-folder-analysis-algo-grid" style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:20px; align-items:center; width:100%;">
     <label class="pk-folder-analysis-algo-option" style="display:flex; align-items:center; cursor:pointer; flex-shrink:0;">
         <input type="radio" name="ana_sim_algo" value="name" ${lastAlgo === 'name' ? 'checked' : ''} style="accent-color:var(--pk-pri); margin-right:6px;">
@@ -59545,6 +59430,8 @@ gmSet('pk_analyze_last_max', inpMax.value.trim());
 gmSet('pk_analyze_last_unit', currentUnit);
 gmSet('pk_analyze_last_keyword', m.querySelector('#an_keyword').value.trim());
 { const pkTopEl = m.querySelector('#an_top_only'); if (pkTopEl) gmSet('pk_analyze_top_only', !!pkTopEl.checked); }
+{ const pkSimTopEl = m.querySelector('#an_sim_top_only'); if (pkSimTopEl) gmSet('pk_analyze_sim_top_only', !!pkSimTopEl.checked); }
+{ const pkFEl = m.querySelector('#an_force'); window._glanForceReq = !!(pkFEl && pkFEl.checked); }
 const algo = m.querySelector('input[name="ana_sim_algo"]:checked')?.value;
 if (algo) gmSet('pk_analyze_last_algo', algo);
 };
@@ -59591,7 +59478,9 @@ if (closeBtn) Object.assign(closeBtn.style, { top: '22px', right: '22px' });
 }
 });
 
-if (result === null) return;
+if (result === null) { window._glanForceReq = false; return; }
+const pkAnaForce = !!window._glanForceReq;
+window._glanForceReq = false;
 const isSimMode = result.mode === 'similar';
 S.analyzeSimGroups = null;
 const minBytes = result.minBytes || 0;
@@ -59704,7 +59593,8 @@ files:[]
 const cacheKey = '__analyze_nodeMap_' + startNodes.map(n => n.id).join('_');
 let useCache = false;
 
-if (window.pkGlobalIndex) {
+if (pkAnaForce) {
+} else if (window.pkGlobalIndex) {
 const cachedArr = window.pkGlobalIndex.getDerived(cacheKey);
 if (Array.isArray(cachedArr)) {
 nodeMap = new Map(cachedArr);
@@ -59757,6 +59647,7 @@ let analyzeFailed = false;
 
 try {
 if (!useCache) {
+window._glanForceFresh = pkAnaForce ? 1 : 0;
 if (window.pkGlobalIndex) {
 const indexResult = await window.pkGlobalIndex.ensureScope(startNodes, {
 signal,
@@ -59770,6 +59661,7 @@ error.code = 'GLOBAL_INDEX_INCOMPLETE';
 throw error;
 }
 }
+if (window.pkGlobalIndex) window._glanForceFresh = 0; else setTimeout(() => { window._glanForceFresh = 0; }, 0);
 await coreRecursiveEngine(startNodes, {
 signal: signal,
 
@@ -59885,8 +59777,14 @@ if (maxSize - minSize <= tolerance) return 1;
 return Math.max(0, Math.min(1, (minSize + tolerance) / maxSize));
 };
 
+const pkSimTopOnly = gmGet('pk_analyze_sim_top_only', true);
+const pkIsTopNode = (f) => pkAnaStartIsCurrent
+    ? (!f.isRoot && f.parentId !== null && !!(nodeMap.get(f.parentId) || {}).isRoot)
+    : !!f.isRoot;
 const folderArr = Array.from(nodeMap.values())
-.filter(f => !f.isShell && (f.files.length >= 2 || f.size > 1024 * 1024))
+.filter(f => pkSimTopOnly
+    ? (pkIsTopNode(f) && (f.files.length >= 2 || f.size > 1024 * 1024))
+    : (!f.isShell && (f.files.length >= 2 || f.size > 1024 * 1024)))
 .map(f => {
 const counts = new Map();
 f.files.forEach(h => counts.set(h, (counts.get(h) || 0) + 1));
