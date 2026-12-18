@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.15
+// @version            5.3.0.16
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -6950,7 +6950,11 @@ return def;
 }
 const POTPLAYER_FOLDER_PLAYLIST_TEXT = Object.freeze({
 label: '팟플레이어로 열 때 폴더 재생목록 만들기',
-desc: '같은 폴더의 영상들을 .m3u 재생목록으로 만들어 내려받습니다. .m3u 파일의 연결 프로그램을 팟플레이어로 지정하세요.',
+desc: '같은 폴더의 영상들을 .m3u 재생목록으로 만들어 내려받습니다. 폴더를 선택하고 외부 재생을 누르면 하위 폴더까지 모두 넣습니다. .m3u 파일의 연결 프로그램을 팟플레이어로 지정하세요.',
+scanning: '폴더 안 영상 찾는 중... {n}개',
+scanFailed: '폴더를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.',
+noVideo: '선택한 폴더에 재생할 영상이 없습니다.',
+limitedFolders: '영상이 많아 앞에서부터 {n}개까지만 넣었습니다.',
 building: '팟플레이어 재생목록 만드는 중 {done}/{total}...',
 done: '재생목록 {n}개를 만들었습니다. 내려받은 .m3u 파일을 열면 팟플레이어에서 재생됩니다.',
 partial: '재생목록 {n}개를 만들었습니다 (링크를 못 받은 {s}개 제외). 내려받은 .m3u 파일을 열어 주세요.',
@@ -33034,6 +33038,22 @@ if (S.uploadMode) return !!(it.file_id && it.status === 'DONE');
 return true;
 }
 
+// Folders picked for "play folder in PotPlayer": only plain folders in the
+// normal drive view, on desktop, with the folder-playlist option on.
+function getSelectedPotPlayerFolders() {
+if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return [];
+if (S.trashMode || S.shareMode || S.shareParseMode || S.offlineMode || S.uploadMode || S.historyMode) return [];
+const ids = getOperationTargetIds();
+if (!ids.length) return [];
+const folders = [];
+for (const id of ids) {
+const item = S.itemMap.get(id);
+if (!item || item.kind !== 'drive#folder' || item._isShareItem) return [];
+folders.push(item);
+}
+return folders;
+}
+
 function getSelectedExternalPlaybackItem() {
 const ids = getOperationTargetIds();
 if (ids.length !== 1) return null;
@@ -46068,7 +46088,7 @@ if (isFolder && searchableCover) {
 
 const hasOfflineReferenceMissingLocalSelected = isOffline && selectedIds.some(id => isOfflineReferenceMissingLocalMarked(S.itemMap.get(id)));
 
-if (UI.btnExt) UI.btnExt.disabled = S.trashMode || hasOfflineReferenceMissingLocalSelected || !isSingleVideo;
+if (UI.btnExt) UI.btnExt.disabled = S.trashMode || hasOfflineReferenceMissingLocalSelected || (!isSingleVideo && !getSelectedPotPlayerFolders().length);
 if (UI.btnVideoScreenshot) {
 const canShowVideoScreenshot = !!UI.btnImgSearch && UI.btnImgSearch.style.display !== 'none';
 const canCaptureVideo = canShowVideoScreenshot && !hasOfflineReferenceMissingLocalSelected && isSingleScreenshotVideo;
@@ -64220,6 +64240,7 @@ return m;
 
 const POTPLAYER_FOLDER_PLAYLIST_MAX = 100;
 const POTPLAYER_FOLDER_PLAYLIST_CONCURRENCY = 3;
+const POTPLAYER_SELECTED_FOLDERS_MAX = 300;
 
 // Videos of the current folder view, starting at the clicked one and wrapping
 // around, so PotPlayer starts on it and the rest follow in on-screen order.
@@ -64242,23 +64263,19 @@ if (startIndex < 0) return [];
 return videos.slice(startIndex).concat(videos.slice(0, startIndex));
 };
 
-// Builds and downloads an .m3u of the folder's videos. Returns false when the
-// caller should fall back to opening the single video.
-const openPotPlayerFolderPlaylist = async (startItem, opts = {}) => {
-if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return false;
-const allItems = getPotPlayerFolderPlaylistItems(startItem);
-if (allItems.length < 2) return false;
-const items = allItems.slice(0, POTPLAYER_FOLDER_PLAYLIST_MAX);
-const T = POTPLAYER_FOLDER_PLAYLIST_TEXT;
-const fillCount = (s, vars) => Object.keys(vars).reduce((acc, k) => acc.split(`{${k}}`).join(String(vars[k])), String(s || ''));
+const fillPotPlayerPlaylistText = (s, vars) => Object.keys(vars).reduce((acc, k) => acc.split(`{${k}}`).join(String(vars[k])), String(s || ''));
 
+// Resolves links for `items` (in order), downloads them as one .m3u and
+// returns true; returns false (nothing downloaded) when too few links work.
+const downloadPotPlayerPlaylist = async (items, opts = {}) => {
+const T = POTPLAYER_FOLDER_PLAYLIST_TEXT;
 const entries = new Array(items.length).fill(null);
 let processed = 0;
 let next = 0;
 let progressTask = null;
 try {
 isGUISensitive = true;
-progressTask = FloatBarManager.create(fillCount(T.building, { done: 0, total: items.length }));
+progressTask = FloatBarManager.create(fillPotPlayerPlaylistText(T.building, { done: 0, total: items.length }));
 const worker = async () => {
 while (next < items.length) {
 const index = next++;
@@ -64276,14 +64293,14 @@ if (url) {
 const duration = Number((item.params && item.params.duration) || -1);
 entries[index] = {
 duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : -1,
-name: escapeM3UInfoText(item.name || 'video'),
+name: escapeM3UInfoText(item._pkPlaylistTitle || item.name || 'video'),
 url
 };
 }
 } catch (e) {
 } finally {
 processed++;
-if (progressTask) progressTask.update(fillCount(T.building, { done: processed, total: items.length }));
+if (progressTask) progressTask.update(fillPotPlayerPlaylistText(T.building, { done: processed, total: items.length }));
 }
 }
 };
@@ -64295,24 +64312,103 @@ scheduleBackgroundResume();
 }
 
 // Without the clicked video the playlist would start somewhere else.
-if (!entries[0]) return false;
+if (opts.requireFirst && !entries[0]) return false;
 const valid = entries.filter(Boolean);
-if (valid.length < 2) return false;
+if (valid.length < (opts.minCount || 1)) return false;
 
 const lines = ['#EXTM3U'];
 valid.forEach(entry => {
 lines.push(`#EXTINF:${entry.duration},${entry.name}`);
 lines.push(entry.url);
 });
-downloadM3UText('\uFEFF' + lines.join('\r\n') + '\r\n', getM3UExportFileName().replace(/_M3U_/, '_PotPlayer_'));
+const fileName = opts.fileName || getM3UExportFileName().replace(/_M3U_/, '_PotPlayer_');
+downloadM3UText('\uFEFF' + lines.join('\r\n') + '\r\n', fileName);
 
 const skipped = items.length - valid.length;
 let message = skipped
-? fillCount(T.partial, { n: valid.length, s: skipped })
-: fillCount(T.done, { n: valid.length });
-if (allItems.length > items.length) message += ' ' + fillCount(T.limited, { n: items.length });
+? fillPotPlayerPlaylistText(T.partial, { n: valid.length, s: skipped })
+: fillPotPlayerPlaylistText(T.done, { n: valid.length });
+if (opts.totalAvailable > items.length) message += ' ' + fillPotPlayerPlaylistText(opts.limitedText || T.limited, { n: items.length });
 showToast(message, skipped ? 'warning' : 'success', 6500);
 return true;
+};
+
+// Builds and downloads an .m3u of the folder's videos. Returns false when the
+// caller should fall back to opening the single video.
+const openPotPlayerFolderPlaylist = async (startItem, opts = {}) => {
+if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return false;
+const allItems = getPotPlayerFolderPlaylistItems(startItem);
+if (allItems.length < 2) return false;
+const items = allItems.slice(0, POTPLAYER_FOLDER_PLAYLIST_MAX);
+return downloadPotPlayerPlaylist(items, {
+firstUrl: opts.firstUrl,
+requireFirst: true,
+minCount: 2,
+totalAvailable: allItems.length
+});
+};
+
+const comparePotPlayerPlaylistPath = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+
+// Selected folders (and everything under them) as one PotPlayer playlist,
+// ordered by folder path and then by name, numbers compared as numbers.
+const openPotPlayerSelectedFoldersPlaylist = async (folders) => {
+const L = getStrings();
+const T = POTPLAYER_FOLDER_PLAYLIST_TEXT;
+if (!Array.isArray(folders) || !folders.length) return false;
+const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+const found = [];
+const seen = new Set();
+const rootNames = new Map(folders.map(f => [f.id, String(f.name || '')]));
+let scanTask = null;
+try {
+isGUISensitive = true;
+scanTask = FloatBarManager.create(fillPotPlayerPlaylistText(T.scanning, { n: 0 }));
+const roots = folders.map(f => Object.assign({}, f, { lineage: [{ id: f.id, name: f.name }], depth: 0, retryCount: 0 }));
+await coreRecursiveEngine(roots, {
+signal: controller ? controller.signal : undefined,
+onFile: (file, parent) => {
+if (!file || !file.id || seen.has(file.id) || !isExternalPlaybackVideoItem(file)) return;
+seen.add(file.id);
+const lineage = (parent && Array.isArray(parent.lineage)) ? parent.lineage : [];
+const pathText = lineage.map(x => String((x && x.name) || '')).join('/');
+found.push(Object.assign({}, file, {
+_pkPlaylistPath: pathText,
+_pkPlaylistTitle: lineage.length > 1 ? `${lineage.slice(1).map(x => x.name).join('/')}/${file.name}` : file.name
+}));
+if (scanTask && (found.length % 20 === 0)) scanTask.update(fillPotPlayerPlaylistText(T.scanning, { n: found.length }));
+}
+});
+} catch (e) {
+if (scanTask) { scanTask.destroy(); scanTask = null; }
+isGUISensitive = false;
+scheduleBackgroundResume();
+showToast(T.scanFailed, 'error', 5000);
+return false;
+} finally {
+if (scanTask) scanTask.destroy();
+}
+
+if (!found.length) {
+isGUISensitive = false;
+scheduleBackgroundResume();
+showToast(T.noVideo, 'warning', 4000);
+return false;
+}
+
+found.sort((a, b) => comparePotPlayerPlaylistPath(a._pkPlaylistPath, b._pkPlaylistPath) || comparePotPlayerPlaylistPath(a.name, b.name));
+const items = found.slice(0, POTPLAYER_SELECTED_FOLDERS_MAX);
+const baseName = folders.length === 1 ? (rootNames.get(folders[0].id) || 'PikPak') : `${rootNames.get(folders[0].id) || 'PikPak'}_외_${folders.length - 1}`;
+const pad = n => String(n).padStart(2, '0');
+const d = new Date();
+const ts = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+const safeBase = String(baseName).replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 60) || 'PikPak';
+return downloadPotPlayerPlaylist(items, {
+minCount: 1,
+totalAvailable: found.length,
+limitedText: T.limitedFolders,
+fileName: `${safeBase}_PotPlayer_${ts}.m3u`
+});
 };
 
 const openDefaultPotPlayerForItem = async (item) => {
@@ -64368,6 +64464,18 @@ return launchMobileVlcWithFallback(cleanUrl, { source: 'default_open' });
 };
 
 UI.btnExt.onclick = async () => {
+const selectedFolders = UI.btnExt.disabled ? [] : getSelectedPotPlayerFolders();
+if (selectedFolders.length) {
+if (UI.btnExt.dataset.pkFolderPlaylistBusy === '1') return;
+UI.btnExt.dataset.pkFolderPlaylistBusy = '1';
+try {
+await openPotPlayerSelectedFoldersPlaylist(selectedFolders);
+} finally {
+delete UI.btnExt.dataset.pkFolderPlaylistBusy;
+updateStat();
+}
+return;
+}
 const item = getSelectedExternalPlaybackItem();
 if (UI.btnExt.disabled || !canExternalPlayItem(item)) {
 updateStat();
