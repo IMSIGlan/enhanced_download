@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.14
+// @version            5.3.0.15
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -205,6 +205,7 @@ entries: [
 { key: 'pk_vol_muted', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_default_video_quality', type: 'enum', defaultValue: 'original', localLimit: { allowed: ['default', 'original', '1080p', '720p', '480p'], maxLen: 32 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_video_load_progress_cache', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
+{ key: 'pk_potplayer_folder_playlist', type: 'boolean', defaultValue: true, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_visual_media_continuous_browse', type: 'boolean', defaultValue: false, localLimit: {}, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_audio_play_mode', type: 'enum', defaultValue: 'order', localLimit: { allowed: ['order', 'loop', 'single', 'shuffle'], maxLen: 16 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
 { key: 'pk_audio_vol_level', type: 'number', defaultValue: 1, localLimit: { min: 0, max: 1 }, isPrefix: false, lru: false, ttl: false, cloudSync: 'default', mergeStrategy: 'localDefaultOnly' },
@@ -6947,6 +6948,19 @@ return normalizeConfigValue(key, v, 'localWrite');
 }
 return def;
 }
+const POTPLAYER_FOLDER_PLAYLIST_TEXT = Object.freeze({
+label: '팟플레이어로 열 때 폴더 재생목록 만들기',
+desc: '같은 폴더의 영상들을 .m3u 재생목록으로 만들어 내려받습니다. .m3u 파일의 연결 프로그램을 팟플레이어로 지정하세요.',
+building: '팟플레이어 재생목록 만드는 중 {done}/{total}...',
+done: '재생목록 {n}개를 만들었습니다. 내려받은 .m3u 파일을 열면 팟플레이어에서 재생됩니다.',
+partial: '재생목록 {n}개를 만들었습니다 (링크를 못 받은 {s}개 제외). 내려받은 .m3u 파일을 열어 주세요.',
+limited: '영상이 많아 누른 영상부터 {n}개까지만 넣었습니다.'
+});
+
+function isPotPlayerFolderPlaylistEnabled() {
+return gmGet('pk_potplayer_folder_playlist', true) !== false;
+}
+
 function gmSet(key, val) {
 const normalized = normalizeConfigValue(key, val, 'localWrite');
 if (normalized === undefined) {
@@ -64146,10 +64160,26 @@ onRetryLikelyFail: () => m.remove()
 };
 }
 
-runBtn.onclick = () => {
+runBtn.onclick = async () => {
 saveExternalPlaybackPlayer(selectedPlayer);
 
 const cleanUrl = getCleanSelectedUrl();
+
+if (selectedPlayer === 'potplayer' && opts.sourceItem && !runBtn.disabled) {
+runBtn.disabled = true;
+let handledByPlaylist = false;
+try {
+handledByPlaylist = await openPotPlayerFolderPlaylist(opts.sourceItem, { firstUrl: cleanUrl });
+} catch (e) {
+handledByPlaylist = false;
+} finally {
+runBtn.disabled = false;
+}
+if (handledByPlaylist) {
+m.remove();
+return;
+}
+}
 
 if (selectedPlayer === 'vlc') {
 launchMobileVlcWithFallback(cleanUrl, {
@@ -64188,9 +64218,107 @@ setTimeout(() => m.remove(), 1000);
 return m;
 };
 
+const POTPLAYER_FOLDER_PLAYLIST_MAX = 100;
+const POTPLAYER_FOLDER_PLAYLIST_CONCURRENCY = 3;
+
+// Videos of the current folder view, starting at the clicked one and wrapping
+// around, so PotPlayer starts on it and the rest follow in on-screen order.
+const getPotPlayerFolderPlaylistItems = (startItem) => {
+if (!startItem || startItem._isShareItem || S.shareParseMode) return [];
+const list = Array.isArray(S.display) ? S.display : [];
+const videos = [];
+const seen = new Set();
+for (let i = 0; i < list.length; i++) {
+const displayItem = list[i];
+const id = displayItem && displayItem.id;
+if (!id || seen.has(id)) continue;
+const it = getM3UExportItemById(id) || displayItem;
+if (!canExternalPlayItem(it)) continue;
+seen.add(id);
+videos.push(it);
+}
+const startIndex = videos.findIndex(it => it.id === startItem.id);
+if (startIndex < 0) return [];
+return videos.slice(startIndex).concat(videos.slice(0, startIndex));
+};
+
+// Builds and downloads an .m3u of the folder's videos. Returns false when the
+// caller should fall back to opening the single video.
+const openPotPlayerFolderPlaylist = async (startItem, opts = {}) => {
+if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return false;
+const allItems = getPotPlayerFolderPlaylistItems(startItem);
+if (allItems.length < 2) return false;
+const items = allItems.slice(0, POTPLAYER_FOLDER_PLAYLIST_MAX);
+const T = POTPLAYER_FOLDER_PLAYLIST_TEXT;
+const fillCount = (s, vars) => Object.keys(vars).reduce((acc, k) => acc.split(`{${k}}`).join(String(vars[k])), String(s || ''));
+
+const entries = new Array(items.length).fill(null);
+let processed = 0;
+let next = 0;
+let progressTask = null;
+try {
+isGUISensitive = true;
+progressTask = FloatBarManager.create(fillCount(T.building, { done: 0, total: items.length }));
+const worker = async () => {
+while (next < items.length) {
+const index = next++;
+const item = items[index];
+try {
+let url = '';
+if (index === 0 && opts.firstUrl) {
+url = String(opts.firstUrl);
+} else {
+const detail = await resolvePlayableDetailForExternal(item);
+const best = getBestSource(detail);
+url = rewriteDownloadLinkForAccel(cleanExternalPlaybackUrl(best && best.src), 'm3u');
+}
+if (url) {
+const duration = Number((item.params && item.params.duration) || -1);
+entries[index] = {
+duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : -1,
+name: escapeM3UInfoText(item.name || 'video'),
+url
+};
+}
+} catch (e) {
+} finally {
+processed++;
+if (progressTask) progressTask.update(fillCount(T.building, { done: processed, total: items.length }));
+}
+}
+};
+await Promise.all(Array.from({ length: Math.min(POTPLAYER_FOLDER_PLAYLIST_CONCURRENCY, items.length) }, worker));
+} finally {
+if (progressTask) progressTask.destroy();
+isGUISensitive = false;
+scheduleBackgroundResume();
+}
+
+// Without the clicked video the playlist would start somewhere else.
+if (!entries[0]) return false;
+const valid = entries.filter(Boolean);
+if (valid.length < 2) return false;
+
+const lines = ['#EXTM3U'];
+valid.forEach(entry => {
+lines.push(`#EXTINF:${entry.duration},${entry.name}`);
+lines.push(entry.url);
+});
+downloadM3UText('\uFEFF' + lines.join('\r\n') + '\r\n', getM3UExportFileName().replace(/_M3U_/, '_PotPlayer_'));
+
+const skipped = items.length - valid.length;
+let message = skipped
+? fillCount(T.partial, { n: valid.length, s: skipped })
+: fillCount(T.done, { n: valid.length });
+if (allItems.length > items.length) message += ' ' + fillCount(T.limited, { n: items.length });
+showToast(message, skipped ? 'warning' : 'success', 6500);
+return true;
+};
+
 const openDefaultPotPlayerForItem = async (item) => {
 const L = getStrings();
 if (!canExternalPlayItem(item)) return false;
+if (await openPotPlayerFolderPlaylist(item)) return true;
 setLoad(true);
 updateLoadTxt(L.loading_detail);
 let detail = item;
@@ -72455,6 +72583,17 @@ const m = showLargeModal(`
             <input type="checkbox" id="set_video_load_progress_cache" ${curVideoLoadProgressCache ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--pk-pri); cursor:pointer;">
         </label>
 
+        ${isMobileExternalPlayerConfig ? '' : `<label for="set_potplayer_folder_playlist" class="pk-setting-wraprow"
+                onmouseover="this.style.borderColor='var(--pk-pri)'"
+                onmouseout="this.style.borderColor='var(--pk-bd)'"
+                style="display:flex; align-items:center; justify-content:space-between; min-height:44px; border:2px solid var(--pk-bd); border-radius:8px; padding:6px 12px; cursor:pointer; background:var(--pk-bg); transition:border-color 0.2s; box-sizing:border-box; gap:10px;">
+            <span style="display:flex; flex-direction:column; gap:2px; user-select:none;">
+                <span style="font-size:14px; color:var(--pk-fg);">${POTPLAYER_FOLDER_PLAYLIST_TEXT.label}</span>
+                <span style="font-size:12px; color:var(--pk-muted,#888); line-height:1.35;">${POTPLAYER_FOLDER_PLAYLIST_TEXT.desc}</span>
+            </span>
+            <input type="checkbox" id="set_potplayer_folder_playlist" ${isPotPlayerFolderPlaylistEnabled() ? 'checked' : ''} style="width:18px; height:18px; flex:0 0 auto; accent-color:var(--pk-pri); cursor:pointer;">
+        </label>`}
+
     </div>
 </div>
 
@@ -74171,6 +74310,7 @@ const exportExactKeys = new Set([
 'pk_search_share_phrase_prompt',
 'pk_default_video_quality',
 'pk_video_load_progress_cache',
+'pk_potplayer_folder_playlist',
 'pk_visual_media_continuous_browse',
 'pk_search_history',
 'pk_expired_shares',
@@ -74360,6 +74500,7 @@ const importExactKeys = new Set([
 'pk_search_share_phrase_prompt',
 'pk_default_video_quality',
 'pk_video_load_progress_cache',
+'pk_potplayer_folder_playlist',
 'pk_visual_media_continuous_browse',
 'pk_search_history',
 'pk_expired_shares',
@@ -74754,6 +74895,8 @@ gmSet('pk_default_open_player', normalizeDefaultOpenPlayer(selectedDefaultOpenPl
 }
 gmSet('pk_default_video_quality', normalizeDefaultVideoQuality(selectedDefaultVideoQuality));
 gmSet('pk_video_load_progress_cache', !!m.querySelector('#set_video_load_progress_cache').checked);
+const potPlayerFolderPlaylistInput = m.querySelector('#set_potplayer_folder_playlist');
+if (potPlayerFolderPlaylistInput) gmSet('pk_potplayer_folder_playlist', !!potPlayerFolderPlaylistInput.checked);
 gmSet(VISUAL_MEDIA_CONTINUOUS_BROWSE_KEY, !!m.querySelector('#set_visual_media_continuous_browse').checked);
 if (newTurbo !== oldTurbo) {
 if (newTurbo) {
