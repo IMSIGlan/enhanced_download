@@ -8,7 +8,7 @@
 // @name:id            pikpak_glan
 // @name:ms            pikpak_glan
 // @namespace          pikpak_glan
-// @version            5.3.0.16
+// @version            5.3.0.17
 // @author             digbug82
 // @license            AGPL-3.0-or-later
 // @description        PikPak 网盘增强：集成 Aria2/Gopeed/ABDM/IDM 下载、下载加速、下载过滤、分享链接解析、文件/文件夹查重、批量重命名、资源清理、批量解压、PotPlayer 直达、M3U 导出、排序与搜索增强、TXT 磁链提取、云归档、数据迁移、目录树导出、以图搜图、视音频播放增强等。
@@ -4509,6 +4509,11 @@ html.pk-txt-preview-fullscreen-lock, body.pk-txt-preview-fullscreen-lock { overf
 .pk-ctx-item { padding: 8px 16px; font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 8px; color: var(--pk-fg); }
 @media (hover:hover) and (pointer:fine){.pk-ctx-item:hover { background: var(--pk-hl); }}
 .pk-ctx-sep { height: 1px; background: var(--pk-bd); margin: 4px 0; }
+.pk-folder-pot { flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; margin-left:auto; padding:0; border:1px solid var(--pk-bd); border-radius:50%; background:var(--pk-bg); color:var(--pk-pri); cursor:pointer; opacity:.55; transition:opacity .15s, transform .15s; }
+.pk-folder-pot svg { width:12px; height:12px; margin-left:2px; }
+.pk-folder-pot:hover { opacity:1; transform:scale(1.1); }
+.pk-gv-cover .pk-folder-pot { position:absolute; right:8px; bottom:8px; margin:0; width:30px; height:30px; z-index:3; box-shadow:0 2px 6px rgba(0,0,0,.25); }
+.pk-gv-cover .pk-folder-pot svg { width:14px; height:14px; }
 .pk-modal-ov { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0, 0, 0, 0.5); z-index: 10001; display: flex; align-items: center; justify-content: center; overscroll-behavior: none; overflow: hidden; padding: 20px; box-sizing: border-box; }
 .pk-modal { position: relative; background: var(--pk-bg); color: var(--pk-fg); padding: 25px; border-radius: 12px; width: 500px; max-height: 100%; overflow: hidden !important; display: flex; flex-direction: column; gap: 15px; border: 1px solid var(--pk-bd); box-shadow: 0 10px 40px rgba(0, 0, 0, 0.4); overscroll-behavior: none; margin: auto; flex-shrink: 1; }
 .pk-magnet-preview-modal > .pk-modal > .pk-modal-close { top:6px; }
@@ -6955,6 +6960,7 @@ scanning: '폴더 안 영상 찾는 중... {n}개',
 scanFailed: '폴더를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.',
 noVideo: '선택한 폴더에 재생할 영상이 없습니다.',
 limitedFolders: '영상이 많아 앞에서부터 {n}개까지만 넣었습니다.',
+playFolder: '팟플레이어로 폴더 재생',
 building: '팟플레이어 재생목록 만드는 중 {done}/{total}...',
 done: '재생목록 {n}개를 만들었습니다. 내려받은 .m3u 파일을 열면 팟플레이어에서 재생됩니다.',
 partial: '재생목록 {n}개를 만들었습니다 (링크를 못 받은 {s}개 제외). 내려받은 .m3u 파일을 열어 주세요.',
@@ -33040,18 +33046,29 @@ return true;
 
 // Folders picked for "play folder in PotPlayer": only plain folders in the
 // normal drive view, on desktop, with the folder-playlist option on.
-function getSelectedPotPlayerFolders() {
-if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return [];
-if (S.trashMode || S.shareMode || S.shareParseMode || S.offlineMode || S.uploadMode || S.historyMode) return [];
-const ids = getOperationTargetIds();
+function getSelectedPotPlayerFolders(targetIds) {
+const ids = Array.isArray(targetIds) ? targetIds : getOperationTargetIds();
 if (!ids.length) return [];
 const folders = [];
 for (const id of ids) {
 const item = S.itemMap.get(id);
-if (!item || item.kind !== 'drive#folder' || item._isShareItem) return [];
+if (!canPotPlayFolderItem(item)) return [];
 folders.push(item);
 }
 return folders;
+}
+
+function canPotPlayFolderItem(item) {
+if (!item || item.kind !== 'drive#folder' || item._isShareItem || item.isHeader) return false;
+if (isMobileExternalPlayerEnvironment() || !isPotPlayerFolderPlaylistEnabled()) return false;
+return !(S.trashMode || S.shareMode || S.shareParseMode || S.offlineMode || S.uploadMode || S.historyMode || S.dupMode || S.analyzeMode);
+}
+
+// Small play button drawn on folder rows and grid cards.
+function getFolderPotPlayButtonHtml(item) {
+if (!canPotPlayFolderItem(item)) return '';
+const tip = esc(POTPLAYER_FOLDER_PLAYLIST_TEXT.playFolder);
+return `<button type="button" class="pk-folder-pot" data-pk-folder-pot="${esc(item.id)}" data-pk-tip="${tip}" aria-label="${tip}"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"></path></svg></button>`;
 }
 
 function getSelectedExternalPlaybackItem() {
@@ -41106,6 +41123,7 @@ html = `
         ${isVideo && hasThumb ? `<div class="pk-gv-play" style="display:${videoPlayDisplay};"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 6.5v11l9-5.5-9-5.5z"></path></svg></div>` : ''}
         ${(!S.shareParseMode && isStarred) ? `<span class="pk-gv-fav${isFolder ? ' pk-gv-fav-folder' : ''}">${_internalGetStarIcon(true).replace('pk-star-toggle', 'pk-star-icon')}</span>` : ''}
         ${gridBlHtml}
+        ${getFolderPotPlayButtonHtml(d)}
         ${isHistoryGrid ? `<div class="pk-history-grid-progress"><div class="pk-history-grid-progress-bar" style="width:${historyPctRaw}%;"></div></div>` : ''}
     </div>
     <div class="pk-gv-info">
@@ -41542,7 +41560,7 @@ ${getDynamicIcon(d)}
 </div>
 </div>`;
 } else {
-html += `<div class="pk-name" ${thumbAttr} data-pk-tip="${nameTip}" style="${isProtected ? 'opacity:1;' : ''}">${getDynamicIcon(d)}<span class="pk-name-txt">${nameDisplay}</span>${isProtected ? `<span class="pk-tag-default">${L.tag_default}</span>` : ''}</div>`;
+html += `<div class="pk-name" ${thumbAttr} data-pk-tip="${nameTip}" style="${isProtected ? 'opacity:1;' : ''}">${getDynamicIcon(d)}<span class="pk-name-txt">${nameDisplay}</span>${isProtected ? `<span class="pk-tag-default">${L.tag_default}</span>` : ''}${getFolderPotPlayButtonHtml(d)}</div>`;
 }
 
 if (showPathCol) {
@@ -42958,8 +42976,15 @@ if (S.trashMode) {
 
     if (ctxSelectedCount === 1) {
         [itms.open, itms.prop].forEach(el => { if(el) el.style.display = 'flex'; });
-        if (itms.extPlay) itms.extPlay.style.display = canExternalPlayItem(d) ? 'flex' : 'none';
         hasGroup2 = true;
+    }
+    if (itms.extPlay) {
+        const ctxPotFolders = getSelectedPotPlayerFolders(ctxSelectedIds);
+        const ctxCanExtPlay = ctxPotFolders.length > 0 || (ctxSelectedCount === 1 && canExternalPlayItem(d));
+        itms.extPlay.style.display = ctxCanExtPlay ? 'flex' : 'none';
+        itms.extPlay.dataset.pkFolderPlay = ctxPotFolders.length ? '1' : '';
+        itms.extPlay.innerHTML = `${CONF.icons.ext} ${ctxPotFolders.length ? esc(POTPLAYER_FOLDER_PLAYLIST_TEXT.playFolder) : L.btn_ext}`;
+        if (ctxCanExtPlay) hasGroup2 = true;
     }
     if (itms.star) {
         let hasUnstarred = false;
@@ -64463,8 +64488,27 @@ if (!cleanUrl) return false;
 return launchMobileVlcWithFallback(cleanUrl, { source: 'default_open' });
 };
 
-UI.btnExt.onclick = async () => {
-const selectedFolders = UI.btnExt.disabled ? [] : getSelectedPotPlayerFolders();
+if (!window.__pkFolderPotDelegated) {
+window.__pkFolderPotDelegated = true;
+const isFolderPotEvent = (e) => !!(e.target && e.target.closest && e.target.closest('.pk-folder-pot'));
+['pointerdown', 'mousedown', 'mouseup', 'dblclick', 'contextmenu'].forEach(type => {
+document.addEventListener(type, (e) => {
+if (isFolderPotEvent(e)) e.stopPropagation();
+}, true);
+});
+document.addEventListener('click', (e) => {
+const btn = e.target && e.target.closest ? e.target.closest('.pk-folder-pot') : null;
+if (!btn) return;
+e.preventDefault();
+e.stopPropagation();
+const folder = S.itemMap.get(btn.dataset.pkFolderPot);
+if (!canPotPlayFolderItem(folder) || typeof UI.btnExt.onclick !== 'function') return;
+UI.btnExt.onclick([folder]);
+}, true);
+}
+
+UI.btnExt.onclick = async (explicitFolders) => {
+const selectedFolders = Array.isArray(explicitFolders) ? explicitFolders : getSelectedPotPlayerFolders();
 if (selectedFolders.length) {
 if (UI.btnExt.dataset.pkFolderPlaylistBusy === '1') return;
 UI.btnExt.dataset.pkFolderPlaylistBusy = '1';
@@ -75767,7 +75811,12 @@ UI.vp.style.opacity = '1';
 }
 
 ctx.querySelector('#ctx-ext-play').onclick = () => {
+const extPlayItem = ctx.querySelector('#ctx-ext-play');
 ctx.style.display = 'none';
+if (extPlayItem && extPlayItem.dataset.pkFolderPlay === '1' && typeof UI.btnExt.onclick === 'function') {
+UI.btnExt.onclick();
+return;
+}
 dispatchMobileContextButton(UI.btnExt);
 };
 
